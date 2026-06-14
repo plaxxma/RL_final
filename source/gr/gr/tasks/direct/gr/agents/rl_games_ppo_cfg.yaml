@@ -36,7 +36,8 @@ params:
       d2rl: True
 
       initializer:
-        name: default
+        name: orthogonal_initializer
+        gain: 1.4142135623730951
       regularizer:
         name: None
 

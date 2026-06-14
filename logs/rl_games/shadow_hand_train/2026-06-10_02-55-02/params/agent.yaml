@@ -1,0 +1,80 @@
+params:
+  seed: 23123
+  env:
+    clip_observations: 5.0
+    clip_actions: 1.0
+  algo:
+    name: a2c_continuous
+  model:
+    name: continuous_a2c_logstd
+  network:
+    name: actor_critic
+    separate: true
+    space:
+      continuous:
+        mu_activation: None
+        sigma_activation: None
+        mu_init:
+          name: default
+        sigma_init:
+          name: const_initializer
+          val: 0.22
+        fixed_sigma: true
+    mlp:
+      units:
+      - 1024
+      - 1024
+      - 512
+      - 512
+      activation: elu
+      d2rl: true
+      initializer:
+        name: orthogonal_initializer
+        gain: 1.4142135623730951
+      regularizer:
+        name: None
+    residual: false
+  load_checkpoint: false
+  load_path: ''
+  config:
+    name: shadow_hand_train
+    env_name: rlgpu
+    device: cuda:0
+    device_name: cuda:0
+    multi_gpu: false
+    ppo: true
+    mixed_precision: false
+    normalize_input: true
+    normalize_value: false
+    value_bootstrap: true
+    num_actors: -1
+    reward_shaper:
+      scale_value: 0.1
+    normalize_advantage: true
+    gamma: 0.96
+    tau: 0.95
+    learning_rate: 3e-4
+    lr_schedule: adaptive
+    schedule_type: standard
+    kl_threshold: 0.016
+    e_clip: 0.2
+    entropy_coef: 0.005
+    clip_value: true
+    horizon_length: 8
+    minibatch_size: 1024
+    mini_epochs: 5
+    grad_norm: 1.0
+    truncate_grads: true
+    critic_coef: 4
+    seq_length: 4
+    bounds_loss_coef: 0.0
+    score_to_win: 20000
+    max_epochs: 5000
+    save_best_after: 50
+    save_frequency: 100
+    player:
+      deterministic: true
+      games_num: 1000
+      print_stats: true
+    train_dir: logs\rl_games\shadow_hand_train
+    full_experiment_name: 2026-06-10_02-55-02

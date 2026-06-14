@@ -143,6 +143,11 @@ class GrEnv(DirectRLEnv):
         self.hand_far_apart = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.obj_far_apart = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.early_terminate = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        # consecutive steps the object has stayed below its reference height (height-drop ET)
+        self.obj_drop_count = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.height_gap = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
+        self.drop_margin = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
+        self.obj_dropped = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
 
         # markers
         self.goal_markers = VisualizationMarkers(self.cfg.goal_marker_cfg)
@@ -155,10 +160,37 @@ class GrEnv(DirectRLEnv):
         self.successes = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
         self.consecutive_successes = torch.zeros(1, dtype=torch.float, device=self.device)
 
+        # curriculum: global policy-step counter (incremented once per env step in _get_dones)
+        self._cur_step = 0
+        # object-frame desired fingertip contact points (filled in _compute_intermediate_values)
+        self.fingertip_desired = torch.zeros((self.num_envs, self.num_fingertips, 3), device=self.device)
+        # per-frame reference contact label per fingertip (filled in _collect_target)
+        self.contact_ref = torch.zeros((self.num_envs, self.num_fingertips), device=self.device)
+        self.ref_motion_gate = torch.zeros(self.num_envs, device=self.device)
+        self.rel_anchor_ids = torch.tensor([0, 5, 9, 13, 17, 4, 8, 12, 16, 20], device=self.device)
+        self.rel_palm_ids = torch.tensor([0, 5, 9, 13, 17], device=self.device)
+
         # global action
         self.is_global = True
         
         self._setup_data()
+
+        # ---- Contact-graph reference labels (data-derived, object-size invariant) ----
+        # Distance of each reference fingertip to the object center over the whole trajectory.
+        ref_ft_center_dist = self.obj_fingertip_pos_seq_offset.norm(dim=-1)  # (seq_len, num_fingertips)
+        # Per-finger closest approach over the trajectory acts as a surface-distance proxy, so the
+        # contact threshold adapts to object size automatically (same rule for every sequence).
+        ref_ft_min_dist = ref_ft_center_dist.min(dim=0).values  # (num_fingertips,)
+        self.contact_ref_seq = (
+            ref_ft_center_dist < (ref_ft_min_dist + self.cfg.contact_margin)
+        ).float()  # (seq_len, num_fingertips)
+        ref_obj_disp = (self.obj_pos_seq - self.obj_pos_seq[0:1]).norm(dim=-1)
+        ref_rot_dot = (self.obj_rot_seq * self.obj_rot_seq[0:1]).sum(dim=-1).abs().clamp(max=1.0)
+        ref_obj_rot_err = 2.0 * torch.acos(ref_rot_dot)
+        self.ref_motion_gate_seq = (
+            (ref_obj_disp > self.cfg.ref_motion_pos_thr)
+            | (ref_obj_rot_err > np.deg2rad(self.cfg.ref_motion_rot_thr_deg))
+        ).float()
 
 
     def _setup_data(self):
@@ -320,12 +352,54 @@ class GrEnv(DirectRLEnv):
 
 
     def _get_rewards(self) -> torch.Tensor:
+        dof_vel = self.hand_dof_vel[:, self.actuated_dof_indices]
         (
             total_reward,
             logs_dict,
         ) = compute_rewards(
-            # TODO: Pass all tensors and scalar weights required by compute_rewards().
+            self.hand_kpts_pos,
+            self.mano_kpts_pos_ref,
+            self.obj_pos,
+            self.obj_pos_ref,
+            self.obj_rot,
+            self.obj_rot_ref,
+            self.fingertip_pos,
+            self.fingertip_desired,
+            self.contact_ref,
+            self.fingertip_contact_forces_buf[:, 0],
+            self.actions,
+            dof_vel,
+            self.cfg.w_hand,
+            self.cfg.w_obj_pos,
+            self.cfg.w_obj_rot,
+            self.cfg.w_contact,
+            self.cfg.w_cg,
+            self.cfg.k_hand,
+            self.cfg.k_obj_pos,
+            self.cfg.k_obj_rot,
+            self.cfg.k_contact,
+            self.cfg.k_cg,
+            self.cfg.force_eps,
+            self.cfg.action_penalty_scale,
+            self.cfg.dof_penalty_scale,
         )
+
+        diagnostic_metrics = self._compute_diagnostic_metrics()
+        palm_normal_reward = self.cfg.w_palm_normal * diagnostic_metrics["metric/palm_normal_quality"]
+        palm_forward_reward = self.cfg.w_palm_forward * diagnostic_metrics["metric/palm_forward_quality"]
+        total_reward = torch.clamp_min(
+            total_reward + palm_normal_reward + palm_forward_reward,
+            0.0,
+        )
+        logs_dict["reward/palm_normal"] = palm_normal_reward
+        logs_dict["reward/palm_forward"] = palm_forward_reward
+        logs_dict["reward/total"] = total_reward
+
+        logs_dict["metric/height_gap"] = self.height_gap
+        logs_dict["metric/drop_margin"] = self.drop_margin
+        logs_dict["metric/obj_drop_count"] = self.obj_drop_count.float()
+        logs_dict["metric/obj_dropped"] = self.obj_dropped
+        logs_dict.update(diagnostic_metrics)
 
         for key, value in logs_dict.items():
             if key not in self.logs_dict:
@@ -341,6 +415,7 @@ class GrEnv(DirectRLEnv):
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         self._compute_intermediate_values()
+        self._cur_step += 1
 
         self.time_out = self.episode_length_buf >= self.max_episode_length - 1
         
@@ -363,6 +438,7 @@ class GrEnv(DirectRLEnv):
         self.logs_dict = dict()
         
         self.successes[env_ids] = 0
+        self.obj_drop_count[env_ids] = 0
         self._compute_intermediate_values()
 
 
@@ -436,7 +512,11 @@ class GrEnv(DirectRLEnv):
 
         self.fingertip_pos_ref = self.fingertip_pos_seq[t]
         self.mano_kpts_pos_ref = self.mano_kpts_pos_seq[t]
-        
+
+        # reference per-finger contact label at the current frame
+        self.contact_ref = self.contact_ref_seq[t]
+        self.ref_motion_gate = self.ref_motion_gate_seq[t]
+
         # next ref
         self.obj_pos_next = self.obj_pos_seq[t_next]
         self.obj_rot_next = self.obj_rot_seq[t_next]
@@ -502,7 +582,66 @@ class GrEnv(DirectRLEnv):
         self._collect_target()
         self._collect_state()
 
-        # TODO: Compute intermediate values used by observations and rewards.
+        # Desired fingertip contact points expressed in the ACTUAL object frame.
+        # We rotate the reference fingertip offset (relative to the reference object) by the
+        # relative rotation between the actual and reference object, then place it on the
+        # actual object position. This tracks contact points on the real object surface and
+        # avoids using the (imprecise) object center as the contact target.
+        offset_ref = self.fingertip_pos_ref - self.obj_pos_ref.unsqueeze(1)
+        R_rel = quat_mul(self.obj_rot, quat_conjugate(self.obj_rot_ref))
+        R_rel_exp = R_rel.unsqueeze(1).expand(-1, self.num_fingertips, -1).reshape(-1, 4)
+        offset_rot = quat_apply(R_rel_exp, offset_ref.reshape(-1, 3)).reshape(
+            self.num_envs, self.num_fingertips, 3
+        )
+        self.fingertip_desired = self.obj_pos.unsqueeze(1) + offset_rot
+
+        # Tracking errors reused for early termination.
+        hand_err = (self.hand_kpts_pos - self.mano_kpts_pos_ref).norm(dim=-1).mean(dim=-1)
+        obj_err = (self.obj_pos - self.obj_pos_ref).norm(dim=-1)
+
+        # Early-termination threshold curriculum (loose -> tight).
+        progress_et = min(self._cur_step / self.cfg.et_curriculum_steps, 1.0)
+        thr_hand = self.cfg.et_thr_hand_init + progress_et * (
+            self.cfg.et_thr_hand_final - self.cfg.et_thr_hand_init
+        )
+        thr_obj = self.cfg.et_thr_obj_init + progress_et * (
+            self.cfg.et_thr_obj_final - self.cfg.et_thr_obj_init
+        )
+        self.hand_far_apart = hand_err > thr_hand
+        self.obj_far_apart = obj_err > thr_obj
+        self.early_terminate = self.hand_far_apart | self.obj_far_apart
+
+        # Height-drop early termination (curriculum: lenient -> strict, tied to gravity schedule).
+        # The object is "dropped/never lifted" when it stays below its reference height by more than
+        # the (shrinking) margin for a sustained window. obj_pos_ref[:, 2] carries the per-frame
+        # reference lift, so this auto-adapts to each sequence's lift timing (no per-sequence value).
+        height_gap = self.obj_pos_ref[:, 2] - self.obj_pos[:, 2]
+        progress_drop = min(self._cur_step / self.cfg.drop_curriculum_steps, 1.0)
+        drop_margin = self.cfg.drop_margin_init + progress_drop * (
+            self.cfg.drop_margin_final - self.cfg.drop_margin_init
+        )
+        dropped_now = height_gap > drop_margin
+        self.obj_drop_count = torch.where(
+            dropped_now, self.obj_drop_count + 1, torch.zeros_like(self.obj_drop_count)
+        )
+        obj_dropped = self.obj_drop_count >= self.cfg.drop_sustain_steps
+        self.early_terminate = self.early_terminate | obj_dropped
+        self.height_gap = height_gap
+        self.drop_margin[:] = drop_margin
+        self.obj_dropped = obj_dropped.float()
+
+        # Gravity curriculum (object only). beta: 0 (object floats) -> 1 (full gravity).
+        # Hand has disable_gravity=True and the table is kinematic, so the object is the only
+        # body affected by gravity; compensating only the object cleanly isolates the curriculum.
+        if not self.play:
+            if not hasattr(self, "_obj_mass"):
+                self._obj_mass = self.object.root_physx_view.get_masses().to(self.device).view(-1)
+            progress_g = min(self._cur_step / self.cfg.gravity_curriculum_steps, 1.0)
+            beta = progress_g
+            forces = torch.zeros((self.num_envs, 1, 3), device=self.device)
+            forces[:, 0, 2] = self._obj_mass * self.cfg.gravity_g * (1.0 - beta)
+            torques = torch.zeros((self.num_envs, 1, 3), device=self.device)
+            self.object.set_external_force_and_torque(forces, torques, is_global=True)
 
         if not self.play:
             # Point visualization for debugging; you may change which points are shown.
@@ -513,14 +652,139 @@ class GrEnv(DirectRLEnv):
 
 
     def compute_full_observations(self):
+        dof_pos = self.hand_dof_pos[:, self.actuated_dof_indices]
+        dof_vel = self.hand_dof_vel[:, self.actuated_dof_indices]
+        contact = self.fingertip_contact_forces_buf[:, 0]  # (num_envs, num_fingertips)
+
+        delta_hand = self.mano_kpts_pos_ref - self.hand_kpts_pos
+        delta_obj_pos = self.obj_pos_ref - self.obj_pos
+        delta_obj_quat = quat_mul(self.obj_rot_ref, quat_conjugate(self.obj_rot))
+        phase = (self.episode_length_buf.float() / self.max_episode_length).unsqueeze(-1)
+
         obs = torch.cat(
             (
-                # TODO: Build the policy observation vector.
-                # Its final dimension must match cfg.observation_space.
+                self.hand_kpts_pos.reshape(self.num_envs, -1),       # 63
+                self.hand_pos,                                        # 3
+                self.hand_rot,                                        # 4
+                dof_pos,                                              # 18
+                dof_vel,                                              # 18
+                contact,                                              # 5
+                self.obj_pos,                                         # 3
+                self.obj_rot,                                         # 4
+                self.mano_kpts_pos_ref.reshape(self.num_envs, -1),    # 63
+                self.obj_pos_ref,                                     # 3
+                self.obj_rot_ref,                                     # 4
+                delta_hand.reshape(self.num_envs, -1),                # 63
+                delta_obj_pos,                                        # 3
+                delta_obj_quat,                                       # 4
+                phase,                                                # 1
             ),
             dim=-1,
         )
         return obs
+
+
+    def _to_object_frame(self, points: torch.Tensor, obj_pos: torch.Tensor, obj_rot: torch.Tensor) -> torch.Tensor:
+        num_points = points.shape[1]
+        rel = points - obj_pos.unsqueeze(1)
+        rot_inv = quat_conjugate(obj_rot).unsqueeze(1).expand(-1, num_points, -1).reshape(-1, 4)
+        return quat_apply(rot_inv, rel.reshape(-1, 3)).reshape(self.num_envs, num_points, 3)
+
+
+    def _compute_diagnostic_metrics(self) -> dict[str, torch.Tensor]:
+        anchor_robot_rel = self._to_object_frame(
+            self.hand_kpts_pos[:, self.rel_anchor_ids], self.obj_pos, self.obj_rot
+        )
+        anchor_ref_rel = self._to_object_frame(
+            self.mano_kpts_pos_ref[:, self.rel_anchor_ids], self.obj_pos_ref, self.obj_rot_ref
+        )
+        anchor_delta = anchor_robot_rel - anchor_ref_rel
+        anchor_err = anchor_delta.norm(dim=-1)
+        rel_hand_obj_mse = (anchor_delta ** 2).sum(dim=-1).mean(dim=-1)
+
+        palm_robot_rel = self._to_object_frame(
+            self.hand_kpts_pos[:, self.rel_palm_ids], self.obj_pos, self.obj_rot
+        )
+        palm_ref_rel = self._to_object_frame(
+            self.mano_kpts_pos_ref[:, self.rel_palm_ids], self.obj_pos_ref, self.obj_rot_ref
+        )
+        palm_err = (palm_robot_rel - palm_ref_rel).norm(dim=-1)
+
+        tip_robot_rel = self._to_object_frame(self.fingertip_pos, self.obj_pos, self.obj_rot)
+        tip_ref_rel = self._to_object_frame(self.fingertip_pos_ref, self.obj_pos_ref, self.obj_rot_ref)
+        tip_delta = tip_robot_rel - tip_ref_rel
+        tip_err = tip_delta.norm(dim=-1)
+        tip_err_sq = (tip_delta ** 2).sum(dim=-1)
+
+        contact_act = (self.fingertip_contact_forces_buf[:, 0] > self.cfg.force_eps).float()
+        ref_contact_count = self.contact_ref.sum(dim=-1)
+        actual_contact_count = contact_act.sum(dim=-1)
+        matched_contact_count = (contact_act * self.contact_ref).sum(dim=-1)
+        contact_precision = matched_contact_count / actual_contact_count.clamp_min(1.0)
+        contact_recall = matched_contact_count / ref_contact_count.clamp_min(1.0)
+        contact_loc_quality = (
+            contact_act * self.contact_ref * torch.exp(-self.cfg.k_contact * tip_err_sq)
+        ).sum(dim=-1) / ref_contact_count.clamp_min(1.0)
+        ref_motion_gate = self.ref_motion_gate
+        nonref_contact_count = (contact_act * (1.0 - self.contact_ref)).sum(dim=-1)
+        nonref_contact_frac = nonref_contact_count / (self.num_fingertips - ref_contact_count).clamp_min(1.0)
+
+        robot_normal = F.normalize(
+            torch.cross(anchor_robot_rel[:, 1] - anchor_robot_rel[:, 0], anchor_robot_rel[:, 4] - anchor_robot_rel[:, 0], dim=-1),
+            dim=-1,
+        )
+        ref_normal = F.normalize(
+            torch.cross(anchor_ref_rel[:, 1] - anchor_ref_rel[:, 0], anchor_ref_rel[:, 4] - anchor_ref_rel[:, 0], dim=-1),
+            dim=-1,
+        )
+        normal_dot = (robot_normal * ref_normal).sum(dim=-1).clamp(-1.0, 1.0)
+        robot_forward_raw = anchor_robot_rel[:, 2] - anchor_robot_rel[:, 0]
+        ref_forward_raw = anchor_ref_rel[:, 2] - anchor_ref_rel[:, 0]
+        robot_forward = F.normalize(
+            robot_forward_raw - (robot_forward_raw * robot_normal).sum(dim=-1, keepdim=True) * robot_normal,
+            dim=-1,
+        )
+        ref_forward = F.normalize(
+            ref_forward_raw - (ref_forward_raw * ref_normal).sum(dim=-1, keepdim=True) * ref_normal,
+            dim=-1,
+        )
+        forward_dot = (robot_forward * ref_forward).sum(dim=-1).clamp(-1.0, 1.0)
+        palm_reward_phase_weight = 0.3 + 0.7 * ref_motion_gate
+        palm_normal_quality_raw = 0.5 * (normal_dot + 1.0)
+        palm_forward_quality_raw = 0.5 * (forward_dot + 1.0)
+        palm_normal_quality = palm_reward_phase_weight * palm_normal_quality_raw
+        palm_forward_quality = palm_reward_phase_weight * palm_forward_quality_raw
+        palm_normal_obj_deg = torch.acos(normal_dot) * (180.0 / np.pi)
+        palm_forward_obj_deg = torch.acos(forward_dot) * (180.0 / np.pi)
+        flip_hinge = torch.clamp_min(-normal_dot, 0.0)
+        flip_gate = ((ref_contact_count > 0.0) & (actual_contact_count > 0.0)).float()
+
+        return {
+            "metric/rel_anchor_err": anchor_err.mean(dim=-1),
+            "metric/rel_hand_obj_mse": rel_hand_obj_mse,
+            "metric/rel_palm_err": palm_err.mean(dim=-1),
+            "metric/rel_tip_err": tip_err.mean(dim=-1),
+            "metric/contact_loc_quality": contact_loc_quality,
+            "metric/ref_contact_count": ref_contact_count,
+            "metric/actual_contact_count": actual_contact_count,
+            "metric/contact_match_count": matched_contact_count,
+            "metric/contact_precision": contact_precision,
+            "metric/contact_recall": contact_recall,
+            "metric/ref_motion_gate": ref_motion_gate,
+            "metric/nonref_contact_count": nonref_contact_count,
+            "metric/nonref_contact_frac": nonref_contact_frac,
+            "metric/palm_reward_phase_weight": palm_reward_phase_weight,
+            "metric/palm_normal_quality": palm_normal_quality,
+            "metric/palm_forward_quality": palm_forward_quality,
+            "metric/palm_normal_quality_raw": palm_normal_quality_raw,
+            "metric/palm_forward_quality_raw": palm_forward_quality_raw,
+            "metric/palm_normal_obj_deg": palm_normal_obj_deg,
+            "metric/palm_forward_obj_deg": palm_forward_obj_deg,
+            "metric/palm_normal_obj_err": 1.0 - normal_dot,
+            "metric/palm_forward_obj_err": 1.0 - forward_dot,
+            "metric/flip_hinge": flip_hinge,
+            "metric/flip_gate": flip_gate,
+        }
     
 
 @torch.jit.script
@@ -535,16 +799,81 @@ def unscale(x, lower, upper):
 
 @torch.jit.script
 def compute_rewards(
-    # TODO: Define the reward function inputs with TorchScript-compatible types.
-    # EX) actions: torch.Tensor,
+    hand_kpts_pos: torch.Tensor,
+    mano_kpts_pos_ref: torch.Tensor,
+    obj_pos: torch.Tensor,
+    obj_pos_ref: torch.Tensor,
+    obj_rot: torch.Tensor,
+    obj_rot_ref: torch.Tensor,
+    fingertip_pos: torch.Tensor,
+    fingertip_desired: torch.Tensor,
+    contact_ref: torch.Tensor,
+    contact_force: torch.Tensor,
+    actions: torch.Tensor,
+    dof_vel: torch.Tensor,
+    w_hand: float,
+    w_obj_pos: float,
+    w_obj_rot: float,
+    w_contact: float,
+    w_cg: float,
+    k_hand: float,
+    k_obj_pos: float,
+    k_obj_rot: float,
+    k_contact: float,
+    k_cg: float,
+    force_eps: float,
+    action_penalty_scale: float,
+    dof_penalty_scale: float,
 ):
-    # TODO: Compute rewards and combine them into the final reward.
+    # Hand keypoint tracking (robot hand_kpts -> human MANO keypoints).
+    hand_err = ((hand_kpts_pos - mano_kpts_pos_ref) ** 2).sum(dim=-1).mean(dim=-1)
+    r_hand = torch.exp(-k_hand * hand_err)
+
+    # Object position tracking.
+    obj_pos_err = ((obj_pos - obj_pos_ref) ** 2).sum(dim=-1)
+    r_obj_pos = torch.exp(-k_obj_pos * obj_pos_err)
+
+    # Object rotation tracking (geodesic angle between quaternions).
+    dot = (obj_rot * obj_rot_ref).sum(dim=-1).abs().clamp(max=1.0)
+    rot_err = 2.0 * torch.acos(dot)
+    r_obj_rot = torch.exp(-k_obj_rot * rot_err * rot_err)
+
+    # Contact/grasp: fingertip tracking in the actual object frame (approach shaping).
+    contact_err = ((fingertip_pos - fingertip_desired) ** 2).sum(dim=-1).mean(dim=-1)
+    r_contact = torch.exp(-k_contact * contact_err)
+
+    # Contact-graph grasp reward: match the reference per-finger contact pattern using the REAL
+    # measured normal contact force (exactly zero in the air -> cannot be gamed by hovering).
+    contact_act = (contact_force > force_eps).float()
+    cg_err = ((contact_act - contact_ref) ** 2).mean(dim=-1)
+    r_cg = torch.exp(-k_cg * cg_err)
+
+    # Regularizers.
+    action_penalty = action_penalty_scale * (actions ** 2).sum(dim=-1)
+    dof_penalty = dof_penalty_scale * (dof_vel ** 2).sum(dim=-1)
+
+    reward = (
+        w_hand * r_hand
+        + w_obj_pos * r_obj_pos
+        + w_obj_rot * r_obj_rot
+        + w_contact * r_contact
+        + w_cg * r_cg
+        + action_penalty
+        + dof_penalty
+    )
     reward = torch.clamp_min(reward, 0.0)
 
     logs_dict = {
         "reward/total": reward,
+        "reward/hand": w_hand * r_hand,
+        "reward/obj_pos": w_obj_pos * r_obj_pos,
+        "reward/obj_rot": w_obj_rot * r_obj_rot,
+        "reward/contact": w_contact * r_contact,
+        "reward/contact_graph": w_cg * r_cg,
+        "reward/action_penalty": action_penalty,
+        "reward/dof_penalty": dof_penalty,
     }
-    
+
     return reward, logs_dict
 
 

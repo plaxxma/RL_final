@@ -18,17 +18,17 @@ from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 
 PROJECT_ROOT = Path(__file__).resolve().parents[6]
 
-# Main sequence
-SEQ_PATH = str(PROJECT_ROOT / "data" / "HOCAP" / "sequence1" / "sequence1.pt")
-OBJ_PATH = str(PROJECT_ROOT / "data" / "HOCAP" / "object" / "sequence1.usd")
-END_FRAME = 250
+# # Main sequence
+# SEQ_PATH = str(PROJECT_ROOT / "data" / "HOCAP" / "sequence1" / "sequence1.pt")
+# OBJ_PATH = str(PROJECT_ROOT / "data" / "HOCAP" / "object" / "sequence1.usd")
+# END_FRAME = 250
 
-# # Optional sequence
-# SEQ_PATH = str(PROJECT_ROOT / "data" / "HOCAP" / "sequence2" / "sequence2.pt")
-# OBJ_PATH = str(PROJECT_ROOT / "data" / "HOCAP" / "object" / "sequence2.usd")
-# END_FRAME = 660
+# Optional sequence
+SEQ_PATH = str(PROJECT_ROOT / "data" / "HOCAP" / "sequence2" / "sequence2.pt")
+OBJ_PATH = str(PROJECT_ROOT / "data" / "HOCAP" / "object" / "sequence2.usd")
+END_FRAME = 660
 
-# # Optional sequence
+# # Optional sequene
 # SEQ_PATH = str(PROJECT_ROOT / "data" / "HOCAP" / "sequence3" / "sequence3.pt")
 # OBJ_PATH = str(PROJECT_ROOT / "data" / "HOCAP" / "object" / "sequence3.usd")
 # END_FRAME = 510
@@ -39,8 +39,12 @@ class GrEnvCfg(DirectRLEnvCfg):
     play = False
     asymmetric_obs = False
     
-    # TODO: Match this dimension to the observation vector built in gr_env.py.
-    observation_space = 
+    # Observation layout built in compute_full_observations():
+    #   hand_kpts(21*3=63) + hand_pos(3) + hand_rot(4) + dof_pos(18) + dof_vel(18)
+    #   + contact(5) + obj_pos(3) + obj_rot(4)
+    #   + mano_kpts_ref(63) + obj_pos_ref(3) + obj_rot_ref(4)
+    #   + delta_hand_kpts(63) + delta_obj_pos(3) + delta_obj_quat(4) + phase(1)
+    observation_space = 259
 
     # env
     decimation = 4
@@ -212,6 +216,66 @@ class GrEnvCfg(DirectRLEnvCfg):
     
     action_penalty_scale = -0.004
     dof_penalty_scale = -0.001
+
+    # ---- Reward weights (identical across all sequences) ----
+    w_hand = 1.0
+    w_obj_pos = 1.0
+    w_obj_rot = 1.0
+    w_contact = 0.5
+    # exp-kernel sharpness (applied to squared error)
+    k_hand = 50.0
+    k_obj_pos = 80.0
+    k_obj_rot = 5.0
+    k_contact = 50.0
+
+    # ---- Contact-graph (force-based) grasp reward (identical across all sequences) ----
+    # Rewards matching the reference per-finger contact pattern using the REAL measured normal
+    # contact force, which is exactly zero in the air -> cannot be satisfied by mimicking the
+    # lifted hand pose without physically grasping (PhysHOI-style contact-graph reward).
+    w_cg = 0.5
+    k_cg = 3.0
+    # Object-frame palm-frame reward. This directly targets the orientation ambiguity that lets the
+    # hand flip while object tracking remains good. It uses only MANO/robot keypoints and object pose,
+    # so it is available for all sequences without contact-label assumptions.
+    w_palm_normal = 0.12
+    w_palm_forward = 0.08
+    # Reference manipulation gate derived from object motion, identical for every sequence. The palm
+    # frame reward stays on during approach (30%) and is emphasized during manipulation (100%).
+    ref_motion_pos_thr = 0.03
+    ref_motion_rot_thr_deg = 15.0
+    # Per-finger contact label is data-derived and object-size invariant:
+    #   contact_ref[t, f] = 1 if (ref fingertip->object-center dist) < per-finger min over the
+    #   trajectory + contact_margin. Same rule for every sequence.
+    contact_margin = 0.03
+    # A fingertip is considered in actual contact when its measured normal force exceeds force_eps.
+    force_eps = 0.01
+
+    # ---- Gravity curriculum (object only) ----
+    # Upward compensating force F = m*g*(1-beta), beta: 0 -> 1 over gravity_curriculum_steps.
+    # At play time beta is forced to 1 (full real gravity, no compensation).
+    gravity_g = 9.81
+    gravity_curriculum_steps = 28000  # ~70% of total policy steps (max_epochs*horizon_length)
+
+    # ---- Early-termination threshold curriculum (loose -> tight) ----
+    et_curriculum_steps = 20000  # ~50% of total policy steps
+    et_thr_hand_init = 0.30
+    et_thr_hand_final = 0.12
+    et_thr_obj_init = 0.30
+    et_thr_obj_final = 0.12
+
+    # ---- Height-drop early termination (identical across all sequences) ----
+    # Terminate when the object stays well BELOW its reference height for a sustained window: this is
+    # the failure state "the object was dropped / never lifted to the reference". It is robust to the
+    # approach phase (object sits at the reference rest height -> gap ~0) and to the gravity curriculum
+    # (compensation only cancels weight, it does NOT lift the object to the reference), so a non-grasp
+    # always produces a height gap once the reference rises. The vertical gap is stricter than the
+    # existing 3D-norm object threshold, which misses an initial few-cm drop. Curriculum tied to the
+    # Use a faster and stricter schedule than gravity curriculum: the prior 0.15 -> 0.05 over
+    # 28000 steps allowed non-lifting policies to survive until the late recovery phase.
+    drop_curriculum_steps = 16000
+    drop_margin_init = 0.12
+    drop_margin_final = 0.035
+    drop_sustain_steps = 8         # consecutive steps below the margin before terminating (~0.27 s)
 
     act_moving_average = 0.5
     global_moving_average = 0.2
